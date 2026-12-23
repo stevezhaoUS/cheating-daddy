@@ -701,6 +701,12 @@ export class MainView extends LitElement {
         _geminiLiveModel: { state: true },
         _groqModel: { state: true },
         _groqImageModel: { state: true },
+        _responseProvider: { state: true },
+        _transcriptionProvider: { state: true },
+        _openRouterApiKey: { state: true },
+        _openRouterModel: { state: true },
+        _openRouterImageModel: { state: true },
+        _responseSettingsError: { state: true },
         _disableGroqThinking: { state: true },
         _tokenError: { state: true },
         _keyError: { state: true },
@@ -730,6 +736,12 @@ export class MainView extends LitElement {
         this._geminiLiveModel = 'gemini-3.1-flash-live-preview';
         this._groqModel = 'qwen/qwen3.6-27b';
         this._groqImageModel = 'qwen/qwen3.6-27b';
+        this._responseProvider = 'default';
+        this._transcriptionProvider = 'gemini';
+        this._openRouterApiKey = '';
+        this._openRouterModel = '';
+        this._openRouterImageModel = '';
+        this._responseSettingsError = {};
         this._disableGroqThinking = true;
         this._tokenError = false;
         this._keyError = false;
@@ -770,6 +782,11 @@ export class MainView extends LitElement {
             this._geminiLiveModel = config.geminiLiveModel || 'gemini-3.1-flash-live-preview';
             this._groqModel = config.groqModel || 'qwen/qwen3.6-27b';
             this._groqImageModel = config.groqImageModel || 'qwen/qwen3.6-27b';
+            this._responseProvider = config.responseProvider === 'openrouter' ? 'openrouter' : 'default';
+            this._transcriptionProvider = config.transcriptionProvider === 'scribe' ? 'scribe' : 'gemini';
+            this._openRouterApiKey = creds.openRouterApiKey || '';
+            this._openRouterModel = config.openRouterModel || '';
+            this._openRouterImageModel = config.openRouterImageModel || '';
             this._disableGroqThinking = config.disableGroqThinking === true;
 
             // Load local AI settings
@@ -969,6 +986,18 @@ export class MainView extends LitElement {
         this.requestUpdate();
     }
 
+    async _saveResponseSetting(field, value) {
+        const state = `_${field}`;
+        this[state] = value;
+        const result = await cheatingDaddy.storage.updateResponseSetting(field, value.trim()).catch(() => ({
+            success: false,
+            error: 'Could not save response setting',
+        }));
+        if (this[state] === value) {
+            this._responseSettingsError = { ...this._responseSettingsError, required: '', [field]: result.success ? '' : result.error };
+        }
+    }
+
     async _saveOpenaiKey(val) {
         this._openaiKey = val;
         try {
@@ -1023,9 +1052,22 @@ export class MainView extends LitElement {
         if (this.isInitializing || this.downloadProgress.active) return;
 
         if (this._mode === 'byok') {
-            if (!this._geminiKey.trim()) {
+            if (this._transcriptionProvider === 'scribe' && this._responseProvider !== 'openrouter') {
+                this.showStartError('Select OpenRouter under AI responses to use Scribe.');
+                return;
+            }
+            if (this._transcriptionProvider !== 'scribe' && !this._geminiKey.trim()) {
                 this._keyError = true;
                 this.requestUpdate();
+                return;
+            }
+            if (this._responseProvider === 'openrouter' && (!this._openRouterApiKey.trim() || !this._openRouterModel.trim())) {
+                this._responseSettingsError = { ...this._responseSettingsError, required: 'Enter an OpenRouter API key and response model.' };
+                return;
+            }
+            if (this._responseSettingsError.responseProvider || this._responseSettingsError.transcriptionProvider ||
+                (this._responseProvider === 'openrouter' &&
+                    ['openRouterApiKey', 'openRouterModel', 'openRouterImageModel'].some(field => this._responseSettingsError[field]))) {
                 return;
             }
         } else if (this._mode === 'local') {
@@ -1034,7 +1076,12 @@ export class MainView extends LitElement {
             }
         }
 
+        this.showStartError('');
         this.onStart();
+    }
+
+    showStartError(message) {
+        this._responseSettingsError = { ...this._responseSettingsError, required: message };
     }
 
     triggerApiKeyError() {
@@ -1162,11 +1209,21 @@ export class MainView extends LitElement {
                 <summary class="config-summary">
                     <span class="config-summary-text">
                         <span class="config-summary-title">Transcription</span>
-                        <span class="config-summary-description">Gemini Live connection</span>
+                        <span class="config-summary-description">${this._transcriptionProvider === 'scribe' ? 'Scribe v3 Live' : 'Gemini Live connection'}</span>
                     </span>
                     ${this._renderConfigChevron()}
                 </summary>
                 <div class="config-content">
+                    <div class="form-group">
+                        <label class="form-label" for="transcription-provider">Transcription provider</label>
+                        <select id="transcription-provider" @change=${e => this._saveResponseSetting('transcriptionProvider', e.target.value)}>
+                            <option value="gemini" ?selected=${this._transcriptionProvider === 'gemini'}>Gemini Live</option>
+                            <option value="scribe" ?selected=${this._transcriptionProvider === 'scribe'}>Scribe v3 Live (OpenRouter)</option>
+                        </select>
+                    </div>
+                    ${this._transcriptionProvider === 'scribe'
+                        ? html`<div class="config-note">Uses the OpenRouter API key from AI responses. OpenRouter bills for connection time.</div>`
+                        : html`
                     <div class="form-group">
                         <label class="form-label">Gemini API Key</label>
                         <input
@@ -1185,6 +1242,7 @@ export class MainView extends LitElement {
                         <label class="form-label">Gemini Live Model</label>
                         <input type="text" .value=${this._geminiLiveModel} @input=${e => this._saveGeminiLiveModel(e.target.value)} />
                     </div>
+                    `}
                 </div>
             </details>
 
@@ -1192,11 +1250,60 @@ export class MainView extends LitElement {
                 <summary class="config-summary">
                     <span class="config-summary-text">
                         <span class="config-summary-title">AI responses</span>
-                        <span class="config-summary-description">Groq key and response model</span>
+                        <span class="config-summary-description">${this._responseProvider === 'openrouter' ? 'OpenRouter' : 'Gemini / Groq'}</span>
                     </span>
                     ${this._renderConfigChevron()}
                 </summary>
                 <div class="config-content">
+                    <div class="form-group">
+                        <label class="form-label" for="response-provider">Response provider</label>
+                        <select id="response-provider" @change=${e => this._saveResponseSetting('responseProvider', e.target.value)}>
+                            <option value="default" ?selected=${this._responseProvider === 'default'}>Gemini / Groq</option>
+                            <option value="openrouter" ?selected=${this._responseProvider === 'openrouter'}>OpenRouter</option>
+                        </select>
+                    </div>
+                    ${this._responseProvider === 'openrouter'
+                        ? html`
+                              <div class="form-group">
+                                  <label class="form-label" for="openrouter-key">OpenRouter API Key</label>
+                                  <input id="openrouter-key" type="password" autocomplete="off" .value=${this._openRouterApiKey}
+                                      @input=${e => this._saveResponseSetting('openRouterApiKey', e.target.value)} />
+                                  <div class="form-hint">
+                                      <span class="link" @click=${() => this.onExternalLink('https://openrouter.ai/keys')}>Get OpenRouter key</span>
+                                  </div>
+                              </div>
+                              <div class="form-group">
+                                  <label class="form-label" for="openrouter-model">OpenRouter Model</label>
+                                  <input id="openrouter-model" type="text" placeholder="provider/model-id" .value=${this._openRouterModel}
+                                      @input=${e => this._saveResponseSetting('openRouterModel', e.target.value)} />
+                              </div>
+                              <div class="form-group">
+                                  <label class="form-label" for="openrouter-image-model">OpenRouter Image Model</label>
+                                  <input id="openrouter-image-model" type="text" placeholder="Optional" .value=${this._openRouterImageModel}
+                                      @input=${e => this._saveResponseSetting('openRouterImageModel', e.target.value)} />
+                                  <div class="form-hint">If blank, screenshots use the response model. The model must accept image input.</div>
+                              </div>
+                              <div class="config-note">OpenRouter receives the transcript and any screenshots you submit.</div>
+                          `
+                        : this._renderGroqSettings()}
+                </div>
+            </details>
+
+            ${Object.entries(this._responseSettingsError)
+                .filter(([field, error]) => error && (!field.startsWith('openRouter') || this._responseProvider === 'openrouter'))
+                .map(([, error]) => html`<div class="config-note" role="alert">${error}</div>`)}
+            ${this._renderStartButton()} ${this._renderDivider()}
+
+            <!-- Cloud promo intentionally removed from the active UI. -->
+
+            <div class="mode-links">
+                <button class="mode-link" @click=${() => this._saveMode('local')}>Use local AI</button>
+            </div>
+        `;
+    }
+
+    _renderGroqSettings() {
+        return html`
                     <div class="form-group">
                         <label class="form-label">Groq API Key</label>
                         <input type="password" placeholder="Optional" .value=${this._groqKey} @input=${e => this._saveGroqKey(e.target.value)} />
@@ -1230,16 +1337,6 @@ export class MainView extends LitElement {
                     <div class="config-note">
                         If the Groq API key is empty, Gemini Live is used for answers instead. Its answer quality may be lower.
                     </div>
-                </div>
-            </details>
-
-            ${this._renderStartButton()} ${this._renderDivider()}
-
-            <!-- Cloud promo intentionally removed from the active UI. -->
-
-            <div class="mode-links">
-                <button class="mode-link" @click=${() => this._saveMode('local')}>Use local AI</button>
-            </div>
         `;
     }
 

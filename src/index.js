@@ -2,7 +2,13 @@ if (require('electron-squirrel-startup')) {
     process.exit(0);
 }
 
-const { app, BrowserWindow, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, globalShortcut, shell, ipcMain } = require('electron');
+
+if (!app.requestSingleInstanceLock()) {
+    app.quit();
+    return;
+}
+
 const { createWindow, updateGlobalShortcuts } = require('./utils/window');
 const { setupGeminiIpcHandlers, stopMacOSAudioCapture, sendToRenderer } = require('./utils/gemini');
 const storage = require('./storage');
@@ -14,6 +20,13 @@ function createMainWindow() {
     mainWindow = createWindow(sendToRenderer, geminiSessionRef);
     return mainWindow;
 }
+
+app.on('second-instance', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+});
 
 app.whenReady().then(async () => {
     // Initialize storage (checks version, resets if needed)
@@ -39,6 +52,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+    globalShortcut.unregisterAll();
     stopMacOSAudioCapture();
     require('./utils/localai').closeLocalSession();
 });
@@ -136,6 +150,24 @@ function setupStorageIpcHandlers() {
             console.error('Error setting Groq API key:', error);
             return { success: false, error: error.message };
         }
+    });
+
+    ipcMain.handle('storage:update-response-setting', async (event, field, value) => {
+        if (typeof value !== 'string') return { success: false, error: 'Invalid setting value' };
+
+        let saved;
+        if (field === 'openRouterApiKey' && /^[!-~]{0,512}$/.test(value)) {
+            saved = storage.setCredentials({ openRouterApiKey: value });
+        } else if (
+            (field === 'responseProvider' && ['default', 'openrouter'].includes(value)) ||
+            (field === 'transcriptionProvider' && ['gemini', 'scribe'].includes(value)) ||
+            (['openRouterModel', 'openRouterImageModel'].includes(field) && /^[a-zA-Z0-9./_:@+-]{0,256}$/.test(value))
+        ) {
+            saved = storage.updateConfig(field, value);
+        } else {
+            return { success: false, error: 'Invalid response setting' };
+        }
+        return saved ? { success: true } : { success: false, error: 'Could not save response setting' };
     });
 
     // ============ PREFERENCES ============

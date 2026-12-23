@@ -49,5 +49,9 @@
         "@reforged/maker-appimage": "^5.0.0",
         "electron": "^30.0.5"
     },
-    "homepage": "https://cheatingdaddy.com"
+    "homepage": "https://cheatingdaddy.com",
+    "allowScripts": {
+        "electron@30.5.1": true,
+        "electron-winstaller@5.4.0": true
+    }
 }

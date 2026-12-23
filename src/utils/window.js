@@ -36,7 +36,7 @@ function createWindow(sendToRenderer, geminiSessionRef) {
     session.defaultSession.setDisplayMediaRequestHandler(
         (request, callback) => {
             desktopCapturer.getSources({ types: ['screen'] }).then(sources => {
-                callback({ video: sources[0], audio: 'loopback' });
+                callback({ video: sources[0], ...(request.audioRequested ? { audio: 'loopback' } : {}) });
             });
         },
         { useSystemPicker: true }
@@ -99,6 +99,8 @@ function getDefaultKeybinds() {
         toggleVisibility: isMac ? 'Cmd+\\' : 'Ctrl+\\',
         toggleClickThrough: isMac ? 'Cmd+M' : 'Ctrl+M',
         nextStep: isMac ? 'Cmd+Enter' : 'Ctrl+Enter',
+        collectScreenshot: isMac ? 'Cmd+Shift+Enter' : 'Ctrl+Shift+Enter',
+        toggleAudioCapture: isMac ? 'Cmd+Shift+M' : 'Ctrl+Shift+M',
         previousResponse: isMac ? 'Cmd+[' : 'Ctrl+[',
         nextResponse: isMac ? 'Cmd+]' : 'Ctrl+]',
         scrollUp: isMac ? 'Cmd+Shift+Up' : 'Ctrl+Shift+Up',
@@ -155,14 +157,21 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
     // Register toggle visibility shortcut
     if (keybinds.toggleVisibility) {
         try {
-            globalShortcut.register(keybinds.toggleVisibility, () => {
-                if (mainWindow.isVisible()) {
+            const registered = globalShortcut.register(keybinds.toggleVisibility, () => {
+                if (mainWindow.isMinimized()) {
+                    mainWindow.restore();
+                    mainWindow.focus();
+                } else if (mainWindow.isVisible()) {
                     mainWindow.hide();
                 } else {
-                    mainWindow.showInactive();
+                    mainWindow.show();
                 }
             });
-            console.log(`Registered toggleVisibility: ${keybinds.toggleVisibility}`);
+            if (registered) {
+                console.log(`Registered toggleVisibility: ${keybinds.toggleVisibility}`);
+            } else {
+                console.warn(`Visibility shortcut ${keybinds.toggleVisibility} is unavailable. Reopen System Host to show the window.`);
+            }
         } catch (error) {
             console.error(`Failed to register toggleVisibility (${keybinds.toggleVisibility}):`, error);
         }
@@ -186,6 +195,20 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
         } catch (error) {
             console.error(`Failed to register toggleClickThrough (${keybinds.toggleClickThrough}):`, error);
         }
+    }
+
+    if (keybinds.toggleAudioCapture) {
+        try {
+            const registered = globalShortcut.register(keybinds.toggleAudioCapture, () => mainWindow.webContents.send('toggle-audio-capture'));
+            if (!registered) console.warn('Could not register toggle audio capture shortcut');
+        } catch (error) {
+            console.error('Could not register toggle audio capture shortcut:', error);
+        }
+    }
+
+    if (keybinds.collectScreenshot) {
+        const registered = globalShortcut.register(keybinds.collectScreenshot, () => mainWindow.webContents.send('collect-screenshot'));
+        if (!registered) console.warn('Could not register collect screenshot shortcut');
     }
 
     // Register next step shortcut (either starts session or takes screenshot based on view)
@@ -289,6 +312,19 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
         } catch (error) {
             console.error(`Failed to register emergencyErase (${keybinds.emergencyErase}):`, error);
         }
+    }
+
+    const unavailable = Object.values(keybinds).filter(keybind => {
+        if (typeof keybind !== 'string' || !keybind) return false;
+        try {
+            return !globalShortcut.isRegistered(keybind);
+        } catch {
+            return true;
+        }
+    });
+    if (unavailable.length) {
+        console.warn('Shortcuts in use by another app:', unavailable);
+        sendToRenderer('update-status', `Shortcut in use by another app: ${[...new Set(unavailable)].join(', ')}. Change it in Settings.`);
     }
 }
 

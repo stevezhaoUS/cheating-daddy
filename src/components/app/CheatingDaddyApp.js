@@ -370,6 +370,7 @@ export class CheatingDaddyApp extends LitElement {
     static properties = {
         currentView: { type: String },
         statusText: { type: String },
+        audioCaptureEnabled: { type: Boolean },
         startTime: { type: Number },
         isRecording: { type: Boolean },
         sessionActive: { type: Boolean },
@@ -394,6 +395,7 @@ export class CheatingDaddyApp extends LitElement {
         super();
         this.currentView = 'main';
         this.statusText = '';
+        this.audioCaptureEnabled = false;
         this.startTime = null;
         this.isRecording = false;
         this.sessionActive = false;
@@ -627,16 +629,26 @@ export class CheatingDaddyApp extends LitElement {
                 return;
             }
         } else {
-            const apiKey = await cheatingDaddy.storage.getApiKey();
-            if (!apiKey || apiKey === '') {
-                const mainView = this.shadowRoot.querySelector('main-view');
-                if (mainView && mainView.triggerApiKeyError) {
-                    mainView.triggerApiKeyError();
+            const config = await cheatingDaddy.storage.getConfig();
+            const mainView = this.shadowRoot.querySelector('main-view');
+            if (config.transcriptionProvider === 'scribe') {
+                const result = await cheatingDaddy.initializeScribe(this.selectedProfile);
+                if (!result.success) {
+                    mainView?.showStartError(result.error);
+                    return;
                 }
-                return;
-            }
+            } else {
+                const apiKey = await cheatingDaddy.storage.getApiKey();
+                if (!apiKey) {
+                    mainView?.triggerApiKeyError();
+                    return;
+                }
 
-            await cheatingDaddy.initializeGemini(this.selectedProfile, this.selectedLanguage);
+                if (!(await cheatingDaddy.initializeGemini(this.selectedProfile, this.selectedLanguage))) {
+                    mainView?.showStartError('Could not connect to Gemini Live.');
+                    return;
+                }
+            }
         }
 
         cheatingDaddy.startCapture(this.selectedScreenshotInterval, this.selectedImageQuality);
@@ -957,6 +969,7 @@ export class CheatingDaddyApp extends LitElement {
                 </div>
                 <div class="live-bar-center">${profileLabels[this.selectedProfile] || 'Session'}</div>
                 <div class="live-bar-right">
+                    <span class="live-bar-text">Audio ${this.audioCaptureEnabled ? 'on' : 'off'}</span>
                     ${this.statusText ? html`<span class="live-bar-text">${this.statusText}</span>` : ''}
                     <span class="live-bar-text">${this.getElapsedTime()}</span>
                     ${this._isClickThrough ? html`<span class="live-bar-text">[click through]</span>` : ''}

@@ -6,7 +6,11 @@ let screenshotInterval = null;
 let audioContext = null;
 let audioProcessor = null;
 let micAudioProcessor = null;
-let audioBuffer = [];
+let micAudioContext = null;
+let microphoneStream = null;
+let audioCaptureEnabled = false;
+let audioCaptureChanging = false;
+let audioCaptureVersion = 0;
 const SAMPLE_RATE = 24000;
 const AUDIO_CHUNK_DURATION = 0.1; // seconds
 const BUFFER_SIZE = 4096; // Increased buffer size for smoother audio
@@ -55,6 +59,9 @@ const storage = {
     },
     async setGroqApiKey(groqApiKey) {
         return ipcRenderer.invoke('storage:set-groq-api-key', groqApiKey);
+    },
+    async updateResponseSetting(field, value) {
+        return ipcRenderer.invoke('storage:update-response-setting', field, value);
     },
 
     // Preferences
@@ -150,7 +157,9 @@ async function initializeGemini(profile = 'interview', language = 'en-US') {
         } else {
             cheatingDaddy.setStatus('error');
         }
+        return success;
     }
+    return false;
 }
 
 async function initializeLocal(profile = 'interview') {
@@ -202,187 +211,118 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
     // Store the image quality for manual screenshots
     currentImageQuality = imageQuality;
 
-    // Refresh preferences cache
     await loadPreferencesCache();
-    const audioMode = preferencesCache.audioMode || 'speaker_only';
-
+    setAudioCaptureEnabled(false);
+    const captureVideo = { frameRate: 1, width: { ideal: 1920 }, height: { ideal: 1080 } };
+    const useLoopback = !isMacOS && preferencesCache.audioMode !== 'mic_only';
     try {
-        if (isMacOS) {
-            // On macOS, use SystemAudioDump for audio and getDisplayMedia for screen
-            console.log('Starting macOS capture with SystemAudioDump...');
-
-            // Start macOS audio capture
-            const audioResult = await ipcRenderer.invoke('start-macos-audio');
-            if (!audioResult.success) {
-                throw new Error('Failed to start macOS audio capture: ' + audioResult.error);
-            }
-
-            // Get screen capture for screenshots
+        try {
             mediaStream = await navigator.mediaDevices.getDisplayMedia({
-                video: {
-                    frameRate: 1,
-                    width: { ideal: 1920 },
-                    height: { ideal: 1080 },
-                },
-                audio: false, // Don't use browser audio on macOS
+                video: captureVideo,
+                audio: useLoopback
+                    ? { sampleRate: SAMPLE_RATE, channelCount: 1, echoCancellation: !isLinux, noiseSuppression: !isLinux, autoGainControl: !isLinux }
+                    : false,
             });
-
-            console.log('macOS screen capture started - audio handled by SystemAudioDump');
-
-            if (audioMode === 'mic_only' || audioMode === 'both') {
-                let micStream = null;
-                try {
-                    micStream = await navigator.mediaDevices.getUserMedia({
-                        audio: {
-                            sampleRate: SAMPLE_RATE,
-                            channelCount: 1,
-                            echoCancellation: true,
-                            noiseSuppression: true,
-                            autoGainControl: true,
-                        },
-                        video: false,
-                    });
-                    console.log('macOS microphone capture started');
-                    setupLinuxMicProcessing(micStream);
-                } catch (micError) {
-                    console.warn('Failed to get microphone access on macOS:', micError);
-                }
-            }
-        } else if (isLinux) {
-            // Linux - use display media for screen capture and try to get system audio
-            try {
-                // First try to get system audio via getDisplayMedia (works on newer browsers)
-                mediaStream = await navigator.mediaDevices.getDisplayMedia({
-                    video: {
-                        frameRate: 1,
-                        width: { ideal: 1920 },
-                        height: { ideal: 1080 },
-                    },
-                    audio: {
-                        sampleRate: SAMPLE_RATE,
-                        channelCount: 1,
-                        echoCancellation: false, // Don't cancel system audio
-                        noiseSuppression: false,
-                        autoGainControl: false,
-                    },
-                });
-
-                console.log('Linux system audio capture via getDisplayMedia succeeded');
-
-                // Setup audio processing for Linux system audio
-                setupLinuxSystemAudioProcessing();
-            } catch (systemAudioError) {
-                console.warn('System audio via getDisplayMedia failed, trying screen-only capture:', systemAudioError);
-
-                // Fallback to screen-only capture
-                mediaStream = await navigator.mediaDevices.getDisplayMedia({
-                    video: {
-                        frameRate: 1,
-                        width: { ideal: 1920 },
-                        height: { ideal: 1080 },
-                    },
-                    audio: false,
-                });
-            }
-
-            // Additionally get microphone input for Linux based on audio mode
-            if (audioMode === 'mic_only' || audioMode === 'both') {
-                let micStream = null;
-                try {
-                    micStream = await navigator.mediaDevices.getUserMedia({
-                        audio: {
-                            sampleRate: SAMPLE_RATE,
-                            channelCount: 1,
-                            echoCancellation: true,
-                            noiseSuppression: true,
-                            autoGainControl: true,
-                        },
-                        video: false,
-                    });
-
-                    console.log('Linux microphone capture started');
-
-                    // Setup audio processing for microphone on Linux
-                    setupLinuxMicProcessing(micStream);
-                } catch (micError) {
-                    console.warn('Failed to get microphone access on Linux:', micError);
-                    // Continue without microphone if permission denied
-                }
-            }
-
-            console.log('Linux capture started - system audio:', mediaStream.getAudioTracks().length > 0, 'microphone mode:', audioMode);
-        } else {
-            // Windows - use display media with loopback for system audio
-            mediaStream = await navigator.mediaDevices.getDisplayMedia({
-                video: {
-                    frameRate: 1,
-                    width: { ideal: 1920 },
-                    height: { ideal: 1080 },
-                },
-                audio: {
-                    sampleRate: SAMPLE_RATE,
-                    channelCount: 1,
-                    echoCancellation: true,
-                    noiseSuppression: true,
-                    autoGainControl: true,
-                },
-            });
-
-            console.log('Windows capture started with loopback audio');
-
-            // Setup audio processing for Windows loopback audio only
-            setupWindowsLoopbackProcessing();
-
-            if (audioMode === 'mic_only' || audioMode === 'both') {
-                let micStream = null;
-                try {
-                    micStream = await navigator.mediaDevices.getUserMedia({
-                        audio: {
-                            sampleRate: SAMPLE_RATE,
-                            channelCount: 1,
-                            echoCancellation: true,
-                            noiseSuppression: true,
-                            autoGainControl: true,
-                        },
-                        video: false,
-                    });
-                    console.log('Windows microphone capture started');
-                    setupLinuxMicProcessing(micStream);
-                } catch (micError) {
-                    console.warn('Failed to get microphone access on Windows:', micError);
-                }
-            }
+        } catch (error) {
+            if (!useLoopback || !isLinux) throw error;
+            mediaStream = await navigator.mediaDevices.getDisplayMedia({ video: captureVideo, audio: false });
         }
-
-        console.log('MediaStream obtained:', {
-            hasVideo: mediaStream.getVideoTracks().length > 0,
-            hasAudio: mediaStream.getAudioTracks().length > 0,
-            videoTrack: mediaStream.getVideoTracks()[0]?.getSettings(),
-        });
-
-        // Manual mode only - screenshots captured on demand via shortcut
-        console.log('Manual mode enabled - screenshots will be captured on demand only');
-    } catch (err) {
-        console.error('Error starting capture:', err);
+        setAudioCaptureEnabled(false);
+        if (mediaStream.getAudioTracks().length) setupSystemAudioProcessing();
+    } catch (error) {
+        console.error('Error starting capture:', error);
         cheatingDaddy.setStatus('error');
     }
 }
 
+function setAudioCaptureEnabled(enabled) {
+    audioCaptureEnabled = enabled;
+    audioCaptureVersion++;
+    for (const track of mediaStream?.getAudioTracks() || []) track.enabled = enabled;
+    cheatingDaddyApp.audioCaptureEnabled = enabled;
+}
+
+function stopMicrophoneCapture() {
+    micAudioProcessor?.disconnect();
+    micAudioProcessor = null;
+    micAudioContext?.close().catch(console.error);
+    micAudioContext = null;
+    microphoneStream?.getTracks().forEach(track => track.stop());
+    microphoneStream = null;
+}
+
+async function toggleAudioCapture() {
+    if (!mediaStream || audioCaptureChanging) return;
+    const stream = mediaStream;
+    const mode = preferencesCache.audioMode || 'speaker_only';
+    audioCaptureChanging = true;
+    let macStarted = false;
+    try {
+        if (audioCaptureEnabled) {
+            setAudioCaptureEnabled(false);
+            stopMicrophoneCapture();
+            if (isMacOS && mode !== 'mic_only') await ipcRenderer.invoke('stop-macos-audio');
+            return;
+        }
+
+        if (mode !== 'speaker_only') {
+            const microphone = await navigator.mediaDevices.getUserMedia({
+                audio: { sampleRate: SAMPLE_RATE, channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+                video: false,
+            });
+            if (stream !== mediaStream) {
+                microphone.getTracks().forEach(track => track.stop());
+                return;
+            }
+            microphoneStream = microphone;
+            setupLinuxMicProcessing(microphone);
+        }
+        if (isMacOS && mode !== 'mic_only') {
+            const result = await ipcRenderer.invoke('start-macos-audio');
+            if (!result.success) throw new Error(result.error || 'System audio is unavailable');
+            macStarted = true;
+        }
+        if (stream !== mediaStream) {
+            if (macStarted) await ipcRenderer.invoke('stop-macos-audio');
+            return;
+        }
+        if (!macStarted && !microphoneStream && !stream.getAudioTracks().length) throw new Error('No audio source is available');
+        setAudioCaptureEnabled(true);
+    } catch (error) {
+        if (stream === mediaStream) {
+            setAudioCaptureEnabled(false);
+            stopMicrophoneCapture();
+            cheatingDaddy.setStatus(`Audio: ${error.message}`);
+        }
+    } finally {
+        audioCaptureChanging = false;
+    }
+}
+
+ipcRenderer.on('toggle-audio-capture', () => toggleAudioCapture());
+
 function setupLinuxMicProcessing(micStream) {
     // Setup microphone audio processing for Linux
-    const micAudioContext = new AudioContext({ sampleRate: SAMPLE_RATE });
+    micAudioContext = new AudioContext({ sampleRate: SAMPLE_RATE });
     const micSource = micAudioContext.createMediaStreamSource(micStream);
     const micProcessor = micAudioContext.createScriptProcessor(BUFFER_SIZE, 1, 1);
 
     let audioBuffer = [];
+    let captureVersion = audioCaptureVersion;
     const samplesPerChunk = SAMPLE_RATE * AUDIO_CHUNK_DURATION;
 
     micProcessor.onaudioprocess = async e => {
+        if (captureVersion !== audioCaptureVersion) {
+            audioBuffer = [];
+            captureVersion = audioCaptureVersion;
+        }
+        if (!audioCaptureEnabled) return;
+        const version = captureVersion;
         const inputData = e.inputBuffer.getChannelData(0);
         audioBuffer.push(...inputData);
 
         // Process audio in chunks
-        while (audioBuffer.length >= samplesPerChunk) {
+        while (audioCaptureEnabled && version === audioCaptureVersion && audioBuffer.length >= samplesPerChunk) {
             const chunk = audioBuffer.splice(0, samplesPerChunk);
             const pcmData16 = convertFloat32ToInt16(chunk);
             const base64Data = arrayBufferToBase64(pcmData16.buffer);
@@ -401,51 +341,28 @@ function setupLinuxMicProcessing(micStream) {
     micAudioProcessor = micProcessor;
 }
 
-function setupLinuxSystemAudioProcessing() {
+function setupSystemAudioProcessing() {
     // Setup system audio processing for Linux (from getDisplayMedia)
     audioContext = new AudioContext({ sampleRate: SAMPLE_RATE });
     const source = audioContext.createMediaStreamSource(mediaStream);
     audioProcessor = audioContext.createScriptProcessor(BUFFER_SIZE, 1, 1);
 
     let audioBuffer = [];
+    let captureVersion = audioCaptureVersion;
     const samplesPerChunk = SAMPLE_RATE * AUDIO_CHUNK_DURATION;
 
     audioProcessor.onaudioprocess = async e => {
-        const inputData = e.inputBuffer.getChannelData(0);
-        audioBuffer.push(...inputData);
-
-        // Process audio in chunks
-        while (audioBuffer.length >= samplesPerChunk) {
-            const chunk = audioBuffer.splice(0, samplesPerChunk);
-            const pcmData16 = convertFloat32ToInt16(chunk);
-            const base64Data = arrayBufferToBase64(pcmData16.buffer);
-
-            await ipcRenderer.invoke('send-audio-content', {
-                data: base64Data,
-                mimeType: 'audio/pcm;rate=24000',
-            });
+        if (captureVersion !== audioCaptureVersion) {
+            audioBuffer = [];
+            captureVersion = audioCaptureVersion;
         }
-    };
-
-    source.connect(audioProcessor);
-    audioProcessor.connect(audioContext.destination);
-}
-
-function setupWindowsLoopbackProcessing() {
-    // Setup audio processing for Windows loopback audio only
-    audioContext = new AudioContext({ sampleRate: SAMPLE_RATE });
-    const source = audioContext.createMediaStreamSource(mediaStream);
-    audioProcessor = audioContext.createScriptProcessor(BUFFER_SIZE, 1, 1);
-
-    let audioBuffer = [];
-    const samplesPerChunk = SAMPLE_RATE * AUDIO_CHUNK_DURATION;
-
-    audioProcessor.onaudioprocess = async e => {
+        if (!audioCaptureEnabled) return;
+        const version = captureVersion;
         const inputData = e.inputBuffer.getChannelData(0);
         audioBuffer.push(...inputData);
 
         // Process audio in chunks
-        while (audioBuffer.length >= samplesPerChunk) {
+        while (audioCaptureEnabled && version === audioCaptureVersion && audioBuffer.length >= samplesPerChunk) {
             const chunk = audioBuffer.splice(0, samplesPerChunk);
             const pcmData16 = convertFloat32ToInt16(chunk);
             const base64Data = arrayBufferToBase64(pcmData16.buffer);
@@ -553,12 +470,14 @@ async function captureScreenshot(imageQuality = 'medium', isManual = false) {
     );
 }
 
-const MANUAL_SCREENSHOT_PROMPT = `Help me on this page, give me the answer no bs, complete answer.
-So if its a code question, give me the approach in few bullet points, then the entire code. Also if theres anything else i need to know, tell me.
-If its a question about the website, give me the answer no bs, complete answer.
-If its a mcq question, give me the answer no bs, complete answer.`;
+let collectedScreens = [];
+let submittingScreens = false;
+ipcRenderer.on('collect-screenshot', () => captureManualScreenshot(null, true));
 
-async function captureManualScreenshot(imageQuality = null) {
+async function captureManualScreenshot(imageQuality = null, collectOnly = false) {
+    const batch = collectedScreens;
+    const stream = mediaStream;
+    if (!collectOnly && submittingScreens) return cheatingDaddy.setStatus('Screenshot analysis in progress');
     console.log('Manual screenshot triggered');
     const quality = imageQuality || currentImageQuality;
 
@@ -622,49 +541,37 @@ async function captureManualScreenshot(imageQuality = null) {
             qualityValue = 0.6;
     }
 
-    offscreenCanvas.toBlob(
-        async blob => {
-            if (!blob) {
-                console.error('Failed to create blob from canvas');
-                return;
-            }
-
-            const reader = new FileReader();
-            reader.onloadend = async () => {
-                const base64data = reader.result.split(',')[1];
-
-                if (!base64data || base64data.length < 100) {
-                    console.error('Invalid base64 data generated');
-                    return;
-                }
-
-                console.log(`Sending image: ${destW}x${destH}, ~${Math.round(base64data.length / 1024)}KB`);
-
-                // Send image with prompt to HTTP API (response streams via IPC events)
-                const result = await ipcRenderer.invoke('send-image-content', {
-                    data: base64data,
-                    prompt: MANUAL_SCREENSHOT_PROMPT,
-                });
-
-                if (result.success) {
-                    console.log(`Image response completed from ${result.model}`);
-                    // Response already displayed via streaming events (new-response/update-response)
-                } else {
-                    console.error('Failed to get image response:', result.error);
-                    cheatingDaddy.addNewResponse(`Error: ${result.error}`);
-                }
-            };
-            reader.readAsDataURL(blob);
-        },
-        'image/jpeg',
-        qualityValue
-    );
+    if (stream !== mediaStream || batch !== collectedScreens) return;
+    const data = offscreenCanvas.toDataURL('image/jpeg', qualityValue).split(',')[1];
+    if (collectOnly) {
+        if (batch.length >= 12) return cheatingDaddy.setStatus('12 screenshots collected. Submit to continue.');
+        batch.push(data);
+        cheatingDaddy.setStatus(`Collected ${batch.length} screenshot(s)`);
+        return;
+    }
+    if (submittingScreens) return;
+    submittingScreens = true;
+    const count = batch.length;
+    try {
+        const result = await ipcRenderer.invoke('send-image-content', { data, previous: batch.slice() });
+        if (batch !== collectedScreens) return;
+        if (result.success) batch.splice(0, count);
+        else cheatingDaddy.addNewResponse(`Error: ${result.error}`);
+    } catch (error) {
+        if (batch === collectedScreens) cheatingDaddy.addNewResponse(`Error: ${error.message}`);
+    } finally {
+        if (batch === collectedScreens) submittingScreens = false;
+    }
 }
 
 // Expose functions to global scope for external access
 window.captureManualScreenshot = captureManualScreenshot;
 
 function stopCapture() {
+    setAudioCaptureEnabled(false);
+    stopMicrophoneCapture();
+    collectedScreens = [];
+    submittingScreens = false;
     if (screenshotInterval) {
         clearInterval(screenshotInterval);
         screenshotInterval = null;
@@ -673,12 +580,6 @@ function stopCapture() {
     if (audioProcessor) {
         audioProcessor.disconnect();
         audioProcessor = null;
-    }
-
-    // Clean up microphone audio processor (Linux only)
-    if (micAudioProcessor) {
-        micAudioProcessor.disconnect();
-        micAudioProcessor = null;
     }
 
     if (audioContext) {
@@ -1086,6 +987,7 @@ const cheatingDaddy = {
 
     // Core functionality
     initializeGemini,
+    initializeScribe: profile => ipcRenderer.invoke('initialize-scribe', profile),
     initializeCloud,
     initializeLocal,
     cancelLocalInitialization,

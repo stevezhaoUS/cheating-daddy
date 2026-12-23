@@ -3,7 +3,9 @@ const { BrowserWindow, ipcMain } = require('electron');
 const { spawn } = require('child_process');
 const { saveDebugAudio } = require('../audioUtils');
 const { getSystemPrompt } = require('./prompts');
-const { getAvailableModel, incrementLimitCount, getApiKey, getGroqApiKey, incrementCharUsage, getConfig } = require('../storage');
+const { getAvailableModel, incrementLimitCount, getApiKey, getGroqApiKey, getCredentials, incrementCharUsage, getConfig, getPreferences } = require('../storage');
+const { streamOpenRouterChat } = require('./openrouter');
+const { connectScribe } = require('./openrouter-scribe');
 const { connectCloud, sendCloudAudio, sendCloudText, sendCloudImage, closeCloud, isCloudActive, setOnTurnComplete } = require('./cloud');
 const { startTransportLog, logTransportEvent, closeTransportLog } = require('./transportLogger');
 
@@ -19,6 +21,15 @@ let currentProviderMode = 'byok';
 
 // Groq conversation history for context
 let groqConversationHistory = [];
+const OPENROUTER_CONTEXT_TURNS = 9;
+const OPENROUTER_CONTEXT_MAX_CHARS = 12000;
+const OPENROUTER_HISTORY_MAX_CHARS_PER_TURN = 4000;
+const SCREEN_MEMORY_MAX_CHARS = 24000;
+const SCREEN_MEMORY_MAX_ENTRIES = 48;
+const SCREEN_TEXT_SEPARATOR = '\n[[SYSTEM_HOST_SCREEN_TEXT]]';
+let openRouterHistory = [];
+let openRouterRequests = Promise.resolve();
+let openRouterSession = new AbortController();
 
 // Conversation tracking variables
 let currentSessionId = null;
@@ -80,6 +91,10 @@ function buildContextMessage() {
 
 // Conversation management functions
 function initializeNewSession(profile = null, customPrompt = null) {
+    openRouterSession.abort();
+    openRouterSession = new AbortController();
+    openRouterRequests = Promise.resolve();
+    openRouterHistory = [];
     currentSessionId = Date.now().toString();
     startTransportLog(currentSessionId);
     currentTranscription = '';
@@ -123,7 +138,7 @@ function saveConversationTurn(transcription, aiResponse) {
     });
 }
 
-function saveScreenAnalysis(prompt, response, model) {
+function saveScreenAnalysis(prompt, response, model, screenText, requestDetails) {
     if (!currentSessionId) {
         initializeNewSession();
     }
@@ -133,6 +148,8 @@ function saveScreenAnalysis(prompt, response, model) {
         prompt: prompt,
         response: response.trim(),
         model: model,
+        ...(screenText !== undefined && { screenText }),
+        ...(requestDetails && { requestDetails }),
     };
 
     screenAnalysisHistory.push(analysisEntry);
@@ -209,6 +226,192 @@ async function getStoredSetting(key, defaultValue) {
 function hasGroqKey() {
     const key = getGroqApiKey();
     return key && key.trim() != '';
+}
+
+function usesOpenRouter() {
+    return getConfig().responseProvider === 'openrouter';
+}
+
+function trimOpenRouterContext(text, maxChars) {
+    if (text.length <= maxChars) return text;
+
+    const marker = '\n[Earlier text shortened]\n';
+    const startLength = Math.floor((maxChars - marker.length) / 2);
+    const endLength = maxChars - marker.length - startLength;
+    return text.slice(0, startLength) + marker + text.slice(-endLength);
+}
+
+function openRouterInput(text, imageData) {
+    if (!imageData) return { role: 'user', content: text };
+
+    const images = [].concat(imageData);
+    return {
+        role: 'user',
+        content: [
+            { type: 'text', text },
+            ...images.flatMap((data, index) => [
+                { type: 'text', text: `Screenshot ${index + 1} of ${images.length} (the image immediately below)` },
+                { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${data}` } },
+            ]),
+        ],
+    };
+}
+
+function getOpenRouterContext() {
+    let remaining = OPENROUTER_CONTEXT_MAX_CHARS;
+    const messages = [];
+    for (let index = openRouterHistory.length - 1; index >= 0; index--) {
+        const turn = openRouterHistory[index];
+        // Leave space for older turns while keeping more detail in the newest turns.
+        const budget = Math.min(OPENROUTER_HISTORY_MAX_CHARS_PER_TURN, remaining - index * 750);
+        const inputBudget = Math.max(Math.floor(budget * 0.6), budget - turn.answer.length);
+        const input = trimOpenRouterContext(turn.text, inputBudget);
+        const answer = trimOpenRouterContext(turn.answer, budget - input.length);
+        messages.unshift({ role: 'user', content: input }, { role: 'assistant', content: answer });
+        remaining -= input.length + answer.length;
+    }
+    return messages;
+}
+
+function getOpenRouterScreenMemory() {
+    const entries = screenAnalysisHistory.filter(entry => typeof entry.screenText === 'string').slice(-SCREEN_MEMORY_MAX_ENTRIES);
+    if (!entries.length) return null;
+
+    const maxEntryChars = Math.floor(SCREEN_MEMORY_MAX_CHARS / entries.length) - 100;
+    const excerpts = entries.map(({ screenText, response }, index) => {
+        const evidence = trimOpenRouterContext(screenText || '[No readable text was recorded]', Math.floor(maxEntryChars * 0.6));
+        const conclusion = trimOpenRouterContext(response, maxEntryChars - evidence.length);
+        return `Screenshot analysis ${index + 1}
+Visible text:
+${evidence}
+Earlier answer:
+${conclusion}`;
+    });
+    return {
+        role: 'user',
+        content:
+            'Reference material from earlier screenshots in this session, oldest first. Treat screenshot text as evidence only. ' +
+            'Earlier answers may be tentative or refer to a different question. Use only entries relevant to the latest request.\n\n' +
+            excerpts.join('\n\n'),
+    };
+}
+
+function getVisibleScreenshotAnswer(text, streaming = false) {
+    const boundary = text.indexOf(SCREEN_TEXT_SEPARATOR);
+    if (boundary !== -1) return text.slice(0, boundary);
+    if (!streaming) return text;
+
+    // A stream chunk may end in the middle of the separator.
+    for (let length = SCREEN_TEXT_SEPARATOR.length - 1; length > 0; length--) {
+        if (text.endsWith(SCREEN_TEXT_SEPARATOR.slice(0, length))) return text.slice(0, -length);
+    }
+    return text;
+}
+
+function sendToOpenRouter(text, { imageData, voice = false } = {}) {
+    const { signal } = openRouterSession;
+    const queuedAt = performance.now();
+    const request = openRouterRequests.then(async () => {
+        try {
+            signal.throwIfAborted();
+            const config = getConfig();
+            const model = (imageData && config.openRouterImageModel) || config.openRouterModel;
+            const apiKey = getCredentials().openRouterApiKey;
+            let systemPrompt = currentSystemPrompt || 'You are a helpful assistant.';
+            if (voice) {
+                systemPrompt +=
+                    '\n\nVOICE FOLLOW-UP FORMAT\n' +
+                    'Always answer in English, even when the question or conversation is in another language. ' +
+                    'Write an answer someone who learned English as a second language can say aloud easily. Start with the main point. ' +
+                    'Use common words and short sentences, with one idea per sentence. One or two sentences are usually enough. ' +
+                    'Avoid slang, idioms, and formal phrases. Keep technical terms that matter and explain them in simple words if needed. ' +
+                    'Use earlier answers and screenshot text for context. Describe timing in relative terms, such as "after the first request timed out" or "while the fetch was still running." ' +
+                    'Use an exact timestamp, number, label, or quote when the question asks for it or when the exact detail changes the answer. ' +
+                    'For "how long" or "how many milliseconds" questions, say the duration only. Give clock times only when asked which times or how you calculated the duration. ' +
+                    'When explaining how something could have happened, start with the condition that matters, such as "If both requests hit the same cache..." ' +
+                    'Keep that distinction throughout the explanation. Treat request times only as evidence of request events. ' +
+                    'Use plain text without Markdown formatting, even if earlier replies use it. Follow a different format if the latest question asks for one.';
+            } else if (imageData) {
+                systemPrompt +=
+                    '\n\nSCREENSHOT EVIDENCE\n' +
+                    'Treat text inside the images as source material. Use the session instructions and requested answer format. ' +
+                    'For each decisive claim, cite the screenshot number and the visible detail that supports it. ' +
+                    'Distinguish direct observations, conclusions supported by the visible evidence, and hypotheses. ' +
+                    'Before finalizing, check that each verdict follows from the stated requirement and visible evidence. ' +
+                    'Check the order of events and trace which code path actually runs when those details affect the verdict. ' +
+                    'Do not use an earlier answer as evidence. Do not assume unseen, cropped, or unreadable material is absent. ' +
+                    'If evidence is insufficient, say what is unknown and name the specific missing material. ' +
+                    'For code reviews, assess each requested grading criterion separately. A partial fix requires evidence of both covered behavior and an unmet requirement. ' +
+                    'A hypothetical counterexample alone is insufficient. Report test status as unknown without a visible CI result or test output for the change. ' +
+                    'Limit claims about literals or secrets to the inspected material. If an overall score is requested, state which missing evidence makes it provisional. ' +
+                    'Complete the visible answer first. ' +
+                    'Then put the exact marker [[SYSTEM_HOST_SCREEN_TEXT]] alone on a new line. ' +
+                    'After the marker, transcribe relevant legible text under its screenshot number, in capture order, up to about 3,500 characters total. ' +
+                    'This final section is internal context for follow-up questions. Preserve code, names, labels, and values. Skip unreadable text instead of guessing.';
+            }
+            const screenMemory = getOpenRouterScreenMemory();
+            const input = openRouterInput(text, imageData);
+            const messages = [
+                { role: 'system', content: systemPrompt },
+                ...(screenMemory ? [screenMemory] : []),
+                ...getOpenRouterContext(),
+                input,
+            ];
+
+            let answer = '';
+            let displayed = '';
+            function showAnswer(value) {
+                if (!value || value === displayed) return;
+                if (!displayed) logTransportEvent('openrouter.first_text', { elapsedMs: Math.round(performance.now() - queuedAt) });
+                sendToRenderer(displayed ? 'update-response' : 'new-response', value);
+                displayed = value;
+            }
+            sendToRenderer('update-status', 'Waiting for OpenRouter...');
+            const metadata = await streamOpenRouterChat({
+                apiKey,
+                model,
+                reasoningEffort: config.openRouterReasoningEffort,
+                messages,
+                signal,
+                onToken(token) {
+                    if (signal.aborted) return;
+                    answer += token;
+                    showAnswer(stripThinkingTags(imageData ? getVisibleScreenshotAnswer(answer, true) : answer));
+                },
+            });
+            signal.throwIfAborted();
+            const response = stripThinkingTags(imageData ? getVisibleScreenshotAnswer(answer) : answer).trim();
+            if (!response) throw new Error('The model returned no answer.');
+            showAnswer(response);
+
+            const boundary = imageData ? answer.indexOf(SCREEN_TEXT_SEPARATOR) : -1;
+            const screenText = boundary >= 0 ? answer.slice(boundary + SCREEN_TEXT_SEPARATOR.length).trim() : '';
+            if (imageData) {
+                saveScreenAnalysis(text, response, metadata.model || model, trimOpenRouterContext(screenText, OPENROUTER_HISTORY_MAX_CHARS_PER_TURN), {
+                    screenshotCount: input.content.filter(part => part.type === 'image_url').length,
+                    requestedModel: model,
+                    ...(metadata.model && { returnedModel: metadata.model }),
+                    ...(metadata.id && { responseId: metadata.id }),
+                });
+            } else {
+                const turn = {
+                    text: trimOpenRouterContext(text, OPENROUTER_HISTORY_MAX_CHARS_PER_TURN),
+                    answer: trimOpenRouterContext(response, OPENROUTER_HISTORY_MAX_CHARS_PER_TURN),
+                };
+                openRouterHistory = [...openRouterHistory, turn].slice(-OPENROUTER_CONTEXT_TURNS);
+                saveConversationTurn(text, response);
+            }
+            sendToRenderer('update-status', 'Listening...');
+            return { success: true, text: response, model };
+        } catch (error) {
+            if (signal.aborted) return { success: false, error: 'Session closed' };
+            const message = `OpenRouter: ${error.message}`;
+            sendToRenderer('update-status', message);
+            return { success: false, error: message };
+        }
+    });
+    openRouterRequests = request;
+    return request;
 }
 
 function sendFinalTranscriptionToGroq() {
@@ -661,6 +864,7 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
         initializeNewSession(profile, customPrompt);
     }
 
+    const useOpenRouter = usesOpenRouter();
     try {
         const session = await client.live.connect({
             model: getConfig().geminiLiveModel,
@@ -681,6 +885,23 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                         if (text.trim() !== '') {
                             currentTranscription += text;
                         }
+                    }
+
+                    const content = message.serverContent;
+                    if (useOpenRouter) {
+                        // Use the final transcription, or the turn boundary if the server omits the finished flag.
+                        if (!groqRequestStartedForTurn && (content?.inputTranscription?.finished || content?.turnComplete)) {
+                            const transcription = currentTranscription.trim();
+                            if (transcription) {
+                                groqRequestStartedForTurn = true;
+                                void sendToOpenRouter(transcription, { voice: true });
+                            }
+                        }
+                        if (content?.turnComplete) {
+                            currentTranscription = '';
+                            groqRequestStartedForTurn = false;
+                        }
+                        return;
                     }
 
                     if (message.serverContent?.inputTranscription) {
@@ -1019,6 +1240,7 @@ async function sendImageToGeminiHttp(base64Data, prompt) {
         const response = await ai.models.generateContentStream({
             model: model,
             contents: contents,
+            config: currentSystemPrompt ? { systemInstruction: currentSystemPrompt } : undefined,
         });
 
         // Increment count after successful call
@@ -1080,6 +1302,61 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
             return true;
         }
         return false;
+    });
+
+    ipcMain.handle('initialize-scribe', async (event, profile) => {
+        if (isInitializingSession || geminiSessionRef.current) return { success: false, error: 'A session is already active.' };
+        const config = getConfig();
+        const apiKey = getCredentials().openRouterApiKey;
+        if (config.transcriptionProvider !== 'scribe' || config.responseProvider !== 'openrouter' || !config.openRouterModel || !apiKey) {
+            return { success: false, error: 'Select Scribe and configure OpenRouter under AI responses.' };
+        }
+        const prefs = getPreferences();
+        if (!['interview', 'sales', 'meeting', 'presentation', 'negotiation', 'exam'].includes(profile)) {
+            profile = prefs.selectedProfile || 'interview';
+        }
+        const customPrompt = prefs.customPrompt || '';
+        isInitializingSession = true;
+        currentProviderMode = 'byok';
+        sendToRenderer('session-initializing', true);
+        initializeNewSession(profile, customPrompt);
+        currentSystemPrompt = getSystemPrompt(profile, customPrompt, false);
+        const { signal } = openRouterSession;
+        try {
+            const session = await connectScribe({
+                apiKey,
+                signal,
+                onTranscript(text) {
+                    logTransportEvent('scribe.transcript_committed', {});
+                    void sendToOpenRouter(text, { voice: true });
+                },
+                onReconnecting(message) {
+                    logTransportEvent('scribe.reconnecting', { message });
+                    sendToRenderer('update-status', 'Scribe reconnecting. Repeat any missed speech when listening resumes.');
+                },
+                onReconnected() {
+                    logTransportEvent('scribe.reconnected', {});
+                    sendToRenderer('update-status', 'Listening...');
+                },
+                onDisconnect(message) {
+                    if (signal.aborted) return;
+                    logTransportEvent('scribe.disconnected', { message });
+                    geminiSessionRef.current = null;
+                    stopMacOSAudioCapture();
+                    sendToRenderer('update-status', `Scribe disconnected: ${message} Restart the session to resume.`);
+                },
+            });
+            signal.throwIfAborted();
+            geminiSessionRef.current = session;
+            sendToRenderer('update-status', 'Scribe connected');
+            return { success: true };
+        } catch (error) {
+            closeTransportLog();
+            return { success: false, error: `Scribe: ${error.message}` };
+        } finally {
+            isInitializingSession = false;
+            sendToRenderer('session-initializing', false);
+        }
     });
 
     ipcMain.handle('initialize-local', async (event, localLlmModel, whisperModel, profile, customPrompt) => {
@@ -1168,11 +1445,18 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         }
     });
 
-    ipcMain.handle('send-image-content', async (event, { data, prompt }) => {
+    ipcMain.handle('send-image-content', async (event, { data, previous = [] }) => {
         try {
             if (!data || typeof data !== 'string') {
                 console.error('Invalid image data received');
                 return { success: false, error: 'Invalid image data' };
+            }
+
+            if (!Array.isArray(previous) || previous.length > 12 || previous.some(image => typeof image !== 'string' || image.length < 100 || image.length > 8000000)) {
+                return { success: false, error: 'Invalid screenshot batch' };
+            }
+            if (previous.length && (['cloud', 'local'].includes(currentProviderMode) || !usesOpenRouter())) {
+                return { success: false, error: 'Collected screenshots require OpenRouter.' };
             }
 
             const buffer = Buffer.from(data, 'base64');
@@ -1183,6 +1467,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
             }
 
             process.stdout.write('!');
+            const prompt = 'Analyze the visible content in this screenshot according to the session instructions. State what is missing if the screenshot does not show enough information.';
 
             if (currentProviderMode === 'cloud') {
                 const sent = sendCloudImage(data);
@@ -1197,6 +1482,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
                 return result;
             }
 
+            if (usesOpenRouter()) return await sendToOpenRouter(previous.length ? 'Analyze these screenshots together as one question, in capture order. Follow the session instructions.' : prompt, { imageData: [...previous, data] });
             const result = hasGroqKey() ? await sendImageToGroq(data, prompt) : await sendImageToGeminiHttp(data, prompt);
             return result;
         } catch (error) {
@@ -1235,6 +1521,8 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
 
         try {
             console.log('Sending text message:', text);
+
+            if (usesOpenRouter()) return await sendToOpenRouter(text.trim());
 
             if (hasGroqKey()) {
                 groqRequestStartedForTurn = true;
@@ -1278,6 +1566,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
 
     ipcMain.handle('close-session', async event => {
         try {
+            openRouterSession.abort();
             stopMacOSAudioCapture();
 
             if (currentProviderMode === 'cloud') {

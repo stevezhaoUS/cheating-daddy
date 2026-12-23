@@ -113,7 +113,7 @@ export class AICustomizeView extends LitElement {
                                     .value=${this._context}
                                     @input=${e => this._saveContext(e.target.value)}
                                 ></textarea>
-                                <div class="form-help">Sent as context at session start. Keep it short.</div>
+                                <div class="form-help">Applied when you start a session, including for screenshots. Leave blank to use the selected profile's instructions.</div>
                             </div>
                         </div>
                     </section>

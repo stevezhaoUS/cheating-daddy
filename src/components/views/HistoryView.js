@@ -403,7 +403,17 @@ export class HistoryView extends LitElement {
                 <div class="message-row screen">
                     <div class="message">
                         <div class="message-body">${entry.response || ''}</div>
-                        <div class="message-meta">${this.formatTime(entry.timestamp)}</div>
+                        <div class="message-meta">
+                            ${this.formatTime(entry.timestamp)}
+                            ${entry.requestDetails?.screenshotCount ? ` · Screenshots submitted: ${entry.requestDetails.screenshotCount}` : ''}
+                            ${entry.requestDetails?.returnedModel ? ` · ${entry.requestDetails.returnedModel}` : entry.model ? ` · Model: ${entry.model}` : ''}
+                        </div>
+                        ${entry.screenText ? html`
+                            <details>
+                                <summary>Text extracted from screenshots</summary>
+                                <div class="message-body">${entry.screenText}</div>
+                            </details>
+                        ` : ''}
                     </div>
                 </div>
             `);

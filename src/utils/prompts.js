@@ -202,6 +202,11 @@ Provide direct exam answers in **markdown format**. Include the question text, t
 };
 
 function buildSystemPrompt(promptParts, customPrompt = '', googleSearchEnabled = true) {
+    const instructions = typeof customPrompt === 'string' ? customPrompt.trim() : '';
+    if (instructions) {
+        return instructions;
+    }
+
     const sections = [promptParts.intro, '\n\n', promptParts.formatRequirements];
 
     // Only add search usage section if Google Search is enabled
@@ -209,7 +214,7 @@ function buildSystemPrompt(promptParts, customPrompt = '', googleSearchEnabled =
         sections.push('\n\n', promptParts.searchUsage);
     }
 
-    sections.push('\n\n', promptParts.content, '\n\nUser-provided context\n-----\n', customPrompt, '\n-----\n\n', promptParts.outputInstructions);
+    sections.push('\n\n', promptParts.content, '\n\n', promptParts.outputInstructions);
 
     return sections.join('');
 }
